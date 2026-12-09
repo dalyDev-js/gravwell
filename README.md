@@ -7,7 +7,7 @@ A one-touch gravity slingshot game. Pull back, let go, and curve a comet around 
 - Grab all three stardust in one flight for three stars.
 - Arcade scoring: close calls, slingshots around planets, hole-in-one bonus, and a HI-SCORE on the title screen.
 - Vector-arcade look: wireframe planets on a gravity-warped grid, CRT scanlines, pixel type.
-- Soundtrack and SFX are real CC0 recordings (see [CREDITS.md](CREDITS.md)); the menu and game themes play in sync and cross-fade.
+- An ethereal orchestral soundtrack with soft chime and bell effects, all CC0 (see [CREDITS.md](CREDITS.md)). Tracks stream and cross-fade between menu and sectors.
 
 ## How the levels work
 
@@ -29,7 +29,7 @@ Press anywhere, drag back, release. Keyboard: arrows aim (Shift for fine), Space
 
 ## Credits
 
-Music by Agecaf, sound effects by Juhani Junkala (both CC0). Full list in [CREDITS.md](CREDITS.md).
+Orchestral soundtrack by Tsorthan Grove, vitalezzz and nene; sound effects by several OpenGameArt artists. All CC0. Full list in [CREDITS.md](CREDITS.md).
 
 ## Develop
 

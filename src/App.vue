@@ -3,14 +3,14 @@ import { ref, nextTick, onMounted } from 'vue'
 import MenuScreen from './components/MenuScreen.vue'
 import GameScreen from './components/GameScreen.vue'
 import { viewTransition } from './transition'
-import { preloadAudio, setMusicMode, unlockAudio } from './game/audio'
+import { preloadAudio, playTrack, trackForLevel, unlockAudio } from './game/audio'
 
 export type Mode = { kind: 'campaign'; n: number } | { kind: 'daily' }
 
 const mode = ref<Mode | null>(null)
 
 function go(next: Mode | null) {
-  setMusicMode(next ? 'game' : 'menu')
+  playTrack(!next ? 'menu' : next.kind === 'daily' ? 'celestial' : trackForLevel(next.n))
   viewTransition(async () => {
     mode.value = next
     await nextTick()

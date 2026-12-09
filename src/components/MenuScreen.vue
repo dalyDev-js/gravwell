@@ -103,8 +103,8 @@ function toggle(key: 'music' | 'sfx') {
           <h2>CREDITS</h2>
           <ul class="how">
             <li><b class="c">GAME</b> Design and code by eldaly.me</li>
-            <li><b class="m">MUSIC</b> "Out in Space" by Agecaf, CC0 (OpenGameArt)</li>
-            <li><b class="a">SFX</b> "The Essential Retro Video Game Sound Effects Collection" by Juhani Junkala, CC0</li>
+            <li><b class="m">MUSIC</b> "Moonlit Lullaby for the Lost" and "The Winged Forest" by Tsorthan Grove, "Celestial Harmony" by vitalezzz, "Beautiful Forest" by nene. All CC0.</li>
+            <li><b class="a">SFX</b> MouseBYTE, Spring Spring, Almitory, NenadSimic, JaggedStone, Someoneman, PWL, Fupi, railkill. All CC0 via OpenGameArt.</li>
             <li><b class="l">TYPE</b> Silkscreen by Jason Kottke, Space Mono by Colophon, SIL OFL</li>
           </ul>
         </template>
