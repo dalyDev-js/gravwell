@@ -77,12 +77,12 @@ function build(seed: number, n: number, id: string): Level {
   const mid = { x: (start.x + hole.x) / 2, y: (start.y + hole.y) / 2 }
   for (let i = 0; i < spec.giants; i++) {
     const rad = range(r, 62, 78)
-    add({ kind: 'giant', r: rad, gm: 7600 * rad * rad, hue: range(r, 20, 60), ring: true }, 40, i === 0 ? mid : undefined)
+    add({ kind: 'giant', r: rad, gm: 7600 * rad * rad, hue: pick(r, [0, 2]), ring: true }, 40, i === 0 ? mid : undefined)
   }
   for (let i = 0; i < spec.planets; i++) {
     const rad = range(r, 30, 54)
     add(
-      { kind: 'planet', r: rad, gm: 9500 * rad * rad, hue: pick(r, [200, 220, 30, 280, 330, 15]), ring: r() < 0.2 },
+      { kind: 'planet', r: rad, gm: 9500 * rad * rad, hue: pick(r, [0, 1, 2, 3]), ring: r() < 0.2 },
       36,
       bodies.length === 0 ? mid : undefined,
     )

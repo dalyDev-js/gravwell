@@ -5,6 +5,9 @@ A one-touch gravity slingshot game. Pull back, let go, and curve a comet around 
 - **30 sectors** that get harder: more planets, orbiting moons, teal pulsars that push, black holes that pull hard, and a shorter aim preview.
 - **Daily Orbit**: a new seeded sky every day, with a shareable result.
 - Grab all three stardust in one flight for three stars.
+- Arcade scoring: close calls, slingshots around planets, hole-in-one bonus, and a HI-SCORE on the title screen.
+- Vector-arcade look: wireframe planets on a gravity-warped grid, CRT scanlines, pixel type.
+- Soundtrack and SFX are real CC0 recordings (see [CREDITS.md](CREDITS.md)); the menu and game themes play in sync and cross-fade.
 
 ## How the levels work
 
@@ -17,12 +20,16 @@ guaranteed solvable with three stars.
 
 - Vue 3.6 **Vapor mode** (`<script setup vapor>`, `createVaporApp`), no virtual DOM
 - Vite 8, TypeScript, Canvas 2D
-- View Transitions API, Web Share API, Vibration API, Web Audio SFX
+- View Transitions API, Web Share API, Vibration API, Web Audio (sample playback, synced music layers)
 - Installable PWA via `vite-plugin-pwa`
 
 ## Controls
 
 Press anywhere, drag back, release. Keyboard: arrows aim (Shift for fine), Space launches, R resets, Esc for the menu.
+
+## Credits
+
+Music by Agecaf, sound effects by Juhani Junkala (both CC0). Full list in [CREDITS.md](CREDITS.md).
 
 ## Develop
 

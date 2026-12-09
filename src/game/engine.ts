@@ -3,19 +3,37 @@ import {
   bodyPos, newFlight, step, simulate,
   type Level, type FlightState, type Vec,
 } from './physics'
-import { sfx, buzz, unlockAudio } from './audio'
+import { play, buzz, unlockAudio } from './audio'
+import { PAL, glow, drawBody, drawWormhole, drawDiamond, starfield, fillDisc } from './draw'
+
+export interface FlightStats {
+  dust: number
+  nearMisses: number
+  slingshots: number
+  score: number
+}
 
 export interface EngineEvents {
   onShot(shots: number): void
   onDust(collected: number): void
-  onEnd(result: 'win' | 'crash' | 'lost', dust: number): void
+  onScore(flightScore: number): void
+  onEnd(result: 'win' | 'crash' | 'lost', stats: FlightStats): void
 }
 
-type Phase = 'aim' | 'fly' | 'dead' | 'won'
+type Phase = 'intro' | 'aim' | 'fly' | 'absorb' | 'dead' | 'won'
 
-interface Particle { x: number; y: number; vx: number; vy: number; life: number; max: number; hue: number }
+interface Spark { x: number; y: number; vx: number; vy: number; life: number; max: number; color: string; len: number }
+interface Popup { x: number; y: number; text: string; color: string; life: number; big: boolean }
 
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)')
+
+export const SCORE = {
+  dust: [250, 500, 750],
+  nearMiss: 150,
+  slingshot: 300,
+  base: 1000,
+  shotBonus: [0, 1000, 500, 250],
+}
 
 export class Engine {
   private ctx: CanvasRenderingContext2D
@@ -30,24 +48,38 @@ export class Engine {
   private ox = 0
   private oy = 0
   private dpr = 1
-  private stars: { x: number; y: number; z: number; tw: number }[] = []
+  private stars: ReturnType<typeof starfield> = []
   private trail: Vec[] = []
-  private particles: Particle[] = []
+  private sparks: Spark[] = []
+  private popups: Popup[] = []
   private collected = new Set<number>()
   private drag: { id: number; sx: number; sy: number; x: number; y: number } | null = null
   private aimV: Vec | null = null
   private lastAimV: Vec | null = null
   private preview: Vec[] = []
+  private ghost: Vec[] = []
   private shots = 0
   private deadTimer = 0
   private shake = 0
   private flash = 0
+  private flashColor: string = PAL.white
+  private hitstop = 0
+  private timeScale = 1
+  private introT = 0
+  private absorbT = 0
+  private holePulse = 0
   private ro: ResizeObserver
   private gridPts: Float32Array = new Float32Array(0)
+  private stats: FlightStats = { dust: 0, nearMisses: 0, slingshots: 0, score: 0 }
+  private nearDone = new Set<number>()
+  private swept: number[] = []
+  private lastAng: number[] = []
+  private slingDone = new Set<number>()
+  private prevPower = 0
   public insets = { top: 64, bottom: 36 }
 
   constructor(private canvas: HTMLCanvasElement, private ev: EngineEvents) {
-    this.ctx = canvas.getContext('2d')!
+    this.ctx = canvas.getContext('2d', { alpha: false })!
     this.ro = new ResizeObserver(() => this.resize())
     this.ro.observe(canvas)
     this.resize()
@@ -71,11 +103,14 @@ export class Engine {
     this.level = level
     this.shots = 0
     this.lastAimV = null
-    this.reset()
+    this.ghost = []
+    this.reset(true)
+    this.phase = 'intro'
+    this.introT = 0
   }
 
-  /** Put the comet back on the pad, keep the shot counter. */
-  reset() {
+  reset(silent = false) {
+    if (!silent && this.phase === 'aim') return
     this.phase = 'aim'
     this.flight = null
     this.trail = []
@@ -83,39 +118,34 @@ export class Engine {
     this.drag = null
     this.aimV = null
     this.preview = []
+    this.timeScale = 1
+    this.stats = { dust: 0, nearMisses: 0, slingshots: 0, score: 0 }
     this.ev.onDust(0)
+    this.ev.onScore(0)
+    if (!silent) play('reset', { volume: 0.6 })
   }
-
-  get canAim() { return this.phase === 'aim' }
 
   // ---------- layout ----------
   private resize() {
     const r = this.canvas.getBoundingClientRect()
-    this.dpr = Math.min(devicePixelRatio || 1, 2.5)
+    this.dpr = Math.min(devicePixelRatio || 1, 2)
     this.canvas.width = Math.max(1, Math.round(r.width * this.dpr))
     this.canvas.height = Math.max(1, Math.round(r.height * this.dpr))
     const availH = r.height - this.insets.top - this.insets.bottom
-    this.scale = Math.min(r.width / (WORLD_W + 40), availH / (WORLD_H + 20))
+    this.scale = Math.min(r.width / (WORLD_W + 24), availH / (WORLD_H + 16))
     this.ox = (r.width - WORLD_W * this.scale) / 2
     this.oy = this.insets.top + (availH - WORLD_H * this.scale) / 2
-    const count = Math.round((r.width * r.height) / 2600)
-    const seedRand = mulberryLite(42)
-    this.stars = Array.from({ length: count }, () => ({
-      x: seedRand() * r.width, y: seedRand() * r.height, z: 0.3 + seedRand() * 0.7, tw: seedRand() * 6.28,
-    }))
-  }
-
-  private toWorld(cx: number, cy: number): Vec {
-    const r = this.canvas.getBoundingClientRect()
-    return { x: (cx - r.left - this.ox) / this.scale, y: (cy - r.top - this.oy) / this.scale }
+    this.stars = starfield(7, Math.round((r.width * r.height) / 2200), r.width, r.height)
   }
 
   // ---------- input ----------
   private down = (e: PointerEvent) => {
     unlockAudio()
+    if (this.phase === 'intro') this.phase = 'aim'
     if (this.phase !== 'aim' || this.drag) return
     this.canvas.setPointerCapture(e.pointerId)
     this.drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, x: e.clientX, y: e.clientY }
+    this.prevPower = 0
     this.updateAim()
   }
 
@@ -144,7 +174,6 @@ export class Engine {
     return Math.min(170, Math.min(r.width, r.height) * 0.32)
   }
 
-  private prevPower = 0
   private updateAim() {
     if (!this.drag || !this.level) return
     const dx = this.drag.sx - this.drag.x
@@ -154,20 +183,23 @@ export class Engine {
     const p = Math.min(1, len / this.maxDrag())
     const power = 0.18 + 0.82 * p
     this.aimV = { x: (dx / len) * MAX_SPEED * power, y: (dy / len) * MAX_SPEED * power }
-    const tick = Math.floor(power * 12)
-    if (tick !== this.prevPower) { this.prevPower = tick; sfx.tick() }
+    const notch = Math.floor(power * 10)
+    if (notch !== this.prevPower) {
+      this.prevPower = notch
+      play('aim', { rate: 0.8 + power * 0.9, volume: 0.35 })
+      if (notch === 10) buzz(6)
+    }
     this.computePreview()
   }
 
-  /** Nudge the aim from the keyboard (accessibility + desktop precision). */
   nudge(dAngle: number, dPower: number) {
+    if (this.phase === 'intro') this.phase = 'aim'
     if (this.phase !== 'aim' || !this.level) return
-    const base = this.aimV ?? this.lastAimV ?? { x: 0, y: -MAX_SPEED * 0.6 }
-    let ang = Math.atan2(base.y, base.x) + dAngle
-    let pow = Math.hypot(base.x, base.y) / MAX_SPEED + dPower
-    pow = Math.max(0.18, Math.min(1, pow))
+    const b = this.aimV ?? this.lastAimV ?? { x: 0, y: -MAX_SPEED * 0.6 }
+    const ang = Math.atan2(b.y, b.x) + dAngle
+    const pow = Math.max(0.18, Math.min(1, Math.hypot(b.x, b.y) / MAX_SPEED + dPower))
     this.aimV = { x: Math.cos(ang) * MAX_SPEED * pow, y: Math.sin(ang) * MAX_SPEED * pow }
-    ang = 0
+    play('aim', { rate: 0.8 + pow * 0.9, volume: 0.3 })
     this.computePreview()
   }
 
@@ -192,18 +224,37 @@ export class Engine {
   private launch(v: Vec) {
     if (!this.level) return
     this.lastAimV = v
+    this.ghost = simulate(this.level, v.x, v.y, true, 4).path.slice(0, 60)
     this.flight = newFlight(this.level, v.x, v.y)
     this.trail = []
     this.collected.clear()
+    this.stats = { dust: 0, nearMisses: 0, slingshots: 0, score: 0 }
+    this.nearDone.clear()
+    this.slingDone.clear()
+    this.swept = this.level.bodies.map(() => 0)
+    this.lastAng = this.level.bodies.map(() => NaN)
     this.ev.onDust(0)
+    this.ev.onScore(0)
     this.phase = 'fly'
     this.aimV = null
     this.preview = []
     this.shots++
     this.ev.onShot(this.shots)
     this.acc = 0
-    sfx.launch()
-    buzz(15)
+    const power = Math.hypot(v.x, v.y) / MAX_SPEED
+    play('launch', { rate: 0.85 + power * 0.35 })
+    buzz(12)
+    const { x, y } = this.level.start
+    for (let i = 0; i < 18; i++) {
+      const a = (i / 18) * Math.PI * 2
+      this.sparks.push({ x, y, vx: Math.cos(a) * 160, vy: Math.sin(a) * 160, life: 0.35, max: 0.35, color: PAL.cyan, len: 6 })
+    }
+  }
+
+  private addScore(points: number, text: string, x: number, y: number, color: string, big = false) {
+    this.stats.score += points
+    this.ev.onScore(this.stats.score)
+    this.popups.push({ x, y, text: `${text} +${points}`, color, life: 1.1, big })
   }
 
   // ---------- loop ----------
@@ -216,72 +267,163 @@ export class Engine {
     this.render()
   }
 
-  private update(dt: number) {
+  private update(rawDt: number) {
     const lvl = this.level
+    if (this.phase === 'intro') {
+      this.introT += rawDt
+      if (this.introT > 1.6) this.phase = 'aim'
+    }
+    this.tickEffects(rawDt)
+    if (this.hitstop > 0) { this.hitstop -= rawDt; return }
+    const dt = rawDt * this.timeScale
     if (lvl && this.phase === 'fly' && this.flight) {
+      const f = this.flight
+      const dh = Math.hypot(lvl.hole.x - f.x, lvl.hole.y - f.y)
+      const toward = (lvl.hole.x - f.x) * f.vx + (lvl.hole.y - f.y) * f.vy > 0
+      const target = !reduceMotion.matches && dh < 130 && toward ? 0.35 : 1
+      this.timeScale += (target - this.timeScale) * Math.min(1, rawDt * 10)
       this.acc += dt
       while (this.acc >= DT && this.phase === 'fly') {
         this.acc -= DT
-        const r = step(lvl, this.flight)
-        if (this.flight.step % 2 === 0) {
-          this.trail.push({ x: this.flight.x, y: this.flight.y })
-          if (this.trail.length > 70) this.trail.shift()
+        const r = step(lvl, f)
+        if (f.step % 2 === 0) {
+          this.trail.push({ x: f.x, y: f.y })
+          if (this.trail.length > 80) this.trail.shift()
         }
+        this.checkTricks(lvl, f)
         lvl.dust.forEach((d, i) => {
-          if (this.collected.has(i) || !this.flight) return
-          if (Math.hypot(d.x - this.flight.x, d.y - this.flight.y) < DUST_R) {
+          if (this.collected.has(i)) return
+          if (Math.hypot(d.x - f.x, d.y - f.y) < DUST_R) {
             this.collected.add(i)
-            this.ev.onDust(this.collected.size)
-            this.burst(d.x, d.y, 50, 14, 0.6)
-            sfx.dust(this.collected.size - 1)
+            const n = this.collected.size
+            this.stats.dust = n
+            this.ev.onDust(n)
+            this.burst(d.x, d.y, PAL.amber, 16, 0.5)
+            this.addScore(SCORE.dust[n - 1], n === 3 ? 'ALL STARDUST' : 'STARDUST', d.x, d.y - 18, PAL.amber, n === 3)
+            play('dust', { rate: [1, 1.19, 1.41][n - 1] })
             buzz(8)
+            if (!reduceMotion.matches) this.hitstop = 0.045
           }
         })
         if (r !== 'fly') this.end(r)
       }
+    } else {
+      this.timeScale = 1
+    }
+    if (this.phase === 'absorb' && this.flight && lvl) {
+      this.absorbT += rawDt
+      const k = Math.min(1, this.absorbT / 0.7)
+      const a = this.absorbT * 14
+      const rr = (1 - k) * 30
+      this.flight.x = lvl.hole.x + Math.cos(a) * rr
+      this.flight.y = lvl.hole.y + Math.sin(a) * rr
+      this.trail.push({ x: this.flight.x, y: this.flight.y })
+      if (this.trail.length > 80) this.trail.shift()
+      if (k >= 1) this.win()
     }
     if (this.phase === 'dead') {
-      this.deadTimer -= dt
-      if (this.deadTimer <= 0) this.reset()
+      this.deadTimer -= rawDt
+      if (this.deadTimer <= 0) this.reset(true)
     }
-    for (const p of this.particles) {
+  }
+
+  private tickEffects(dt: number) {
+    for (const p of this.sparks) {
       p.x += p.vx * dt
       p.y += p.vy * dt
-      p.vx *= 0.98
-      p.vy *= 0.98
+      p.vx *= 0.97
+      p.vy *= 0.97
       p.life -= dt
     }
-    this.particles = this.particles.filter((p) => p.life > 0)
+    this.sparks = this.sparks.filter((p) => p.life > 0)
+    for (const p of this.popups) { p.life -= dt; p.y -= dt * 36 }
+    this.popups = this.popups.filter((p) => p.life > 0)
     this.shake = Math.max(0, this.shake - dt * 30)
-    this.flash = Math.max(0, this.flash - dt * 2)
+    this.flash = Math.max(0, this.flash - dt * 2.5)
+    this.holePulse = Math.max(0, this.holePulse - dt * 1.5)
+  }
+
+  /** Close calls and slingshots: the skill moves that score extra. */
+  private checkTricks(lvl: Level, f: FlightState) {
+    const p = { x: 0, y: 0 }
+    lvl.bodies.forEach((b, i) => {
+      bodyPos(lvl, i, f.t, p)
+      const dx = f.x - p.x
+      const dy = f.y - p.y
+      const d = Math.hypot(dx, dy)
+      if (!this.nearDone.has(i) && b.gm > 0 && d < b.r + 20 && d > b.r) {
+        this.nearDone.add(i)
+        this.stats.nearMisses++
+        this.addScore(SCORE.nearMiss, 'CLOSE CALL', f.x, f.y - 16, PAL.cyan)
+        play('nearmiss', { volume: 0.7 })
+      }
+      if (b.gm > 0 && d < b.r * 3.2) {
+        const ang = Math.atan2(dy, dx)
+        if (!Number.isNaN(this.lastAng[i])) {
+          let da = ang - this.lastAng[i]
+          if (da > Math.PI) da -= Math.PI * 2
+          if (da < -Math.PI) da += Math.PI * 2
+          this.swept[i] += da
+          if (!this.slingDone.has(i) && Math.abs(this.swept[i]) > Math.PI * 0.85) {
+            this.slingDone.add(i)
+            this.stats.slingshots++
+            this.addScore(SCORE.slingshot, 'SLINGSHOT', f.x, f.y - 16, PAL.lime)
+            play('nearmiss', { rate: 1.5, volume: 0.8 })
+          }
+        }
+        this.lastAng[i] = ang
+      } else {
+        this.lastAng[i] = NaN
+        this.swept[i] = 0
+      }
+    })
   }
 
   private end(r: 'win' | 'crash' | 'lost') {
     const f = this.flight!
     if (r === 'win') {
-      this.phase = 'won'
-      this.flash = 1
-      this.burst(this.level!.hole.x, this.level!.hole.y, 280, 60, 1.2)
-      sfx.win()
-      buzz([20, 40, 20, 40, 60])
-    } else {
-      this.phase = 'dead'
-      this.deadTimer = r === 'crash' ? 0.9 : 0.5
-      if (r === 'crash') {
-        this.burst(f.x, f.y, 20, 40, 0.9)
-        if (!reduceMotion.matches) this.shake = 10
-        sfx.crash()
-        buzz(60)
-      } else sfx.lost()
+      this.phase = 'absorb'
+      this.absorbT = 0
+      this.timeScale = 1
+      play('portal')
+      buzz([15, 30, 15])
+      return
     }
-    this.ev.onEnd(r, this.collected.size)
+    this.phase = 'dead'
+    this.deadTimer = r === 'crash' ? 1 : 0.6
+    if (r === 'crash') {
+      const color = this.level!.bodies[f.hit]?.kind === 'repulsor' ? PAL.lime : PAL.red
+      this.burst(f.x, f.y, color, 34, 0.9)
+      this.burst(f.x, f.y, PAL.white, 10, 0.5)
+      if (!reduceMotion.matches) { this.shake = 12; this.flash = 0.6; this.flashColor = PAL.red }
+      play('crash', { volume: 0.9 })
+      buzz(70)
+      this.popups.push({ x: f.x, y: f.y - 20, text: 'IMPACT', color: PAL.red, life: 1, big: true })
+    } else {
+      play('lost', { volume: 0.7 })
+      const cx = Math.min(WORLD_W - 110, Math.max(110, f.x))
+      const cy = Math.min(WORLD_H - 30, Math.max(30, f.y))
+      this.popups.push({ x: cx, y: cy, text: 'LOST SIGNAL', color: PAL.violet, life: 1, big: true })
+    }
+    this.ev.onEnd(r, { ...this.stats })
   }
 
-  private burst(x: number, y: number, hue: number, n: number, life: number) {
+  private win() {
+    const lvl = this.level!
+    this.phase = 'won'
+    this.flash = 1
+    this.flashColor = PAL.magenta
+    this.holePulse = 1
+    this.burst(lvl.hole.x, lvl.hole.y, PAL.magenta, 50, 1.3)
+    this.burst(lvl.hole.x, lvl.hole.y, PAL.cyan, 30, 1)
+    this.ev.onEnd('win', { ...this.stats })
+  }
+
+  private burst(x: number, y: number, color: string, n: number, life: number) {
     for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2
-      const s = 40 + Math.random() * 220
-      this.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: life * (0.5 + Math.random() * 0.5), max: life, hue: hue + Math.random() * 40 - 20 })
+      const s = 60 + Math.random() * 260
+      this.sparks.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: life * (0.5 + Math.random() * 0.5), max: life, color, len: 4 + Math.random() * 10 })
     }
   }
 
@@ -291,18 +433,16 @@ export class Engine {
     const w = this.canvas.width / dpr
     const h = this.canvas.height / dpr
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    const bg = ctx.createRadialGradient(w / 2, h * 0.3, 0, w / 2, h * 0.3, Math.max(w, h))
-    bg.addColorStop(0, '#120f2e')
-    bg.addColorStop(0.6, '#07061a')
-    bg.addColorStop(1, '#030210')
-    ctx.fillStyle = bg
+    ctx.fillStyle = PAL.bg
     ctx.fillRect(0, 0, w, h)
     const still = reduceMotion.matches
+    ctx.fillStyle = '#cfd6ff'
     for (const s of this.stars) {
-      const a = still ? 0.6 * s.z : (0.35 + 0.35 * Math.sin(this.time * 1.5 + s.tw)) * s.z
-      ctx.fillStyle = `rgba(220,225,255,${a})`
-      ctx.fillRect(s.x, s.y, s.z * 1.6, s.z * 1.6)
+      ctx.globalAlpha = still ? 0.5 * s.z : (0.3 + 0.35 * Math.sin(this.time * 1.3 + s.tw)) * s.z
+      const sz = s.z > 0.85 ? 2 : 1
+      ctx.fillRect(Math.round(s.x), Math.round(s.y), sz, sz)
     }
+    ctx.globalAlpha = 1
     const lvl = this.level
     if (!lvl) return
 
@@ -310,40 +450,76 @@ export class Engine {
     const sy = this.shake ? (Math.random() - 0.5) * this.shake : 0
     ctx.setTransform(dpr * this.scale, 0, 0, dpr * this.scale, dpr * (this.ox + sx), dpr * (this.oy + sy))
 
-    const t = this.flight && this.phase !== 'aim' ? this.flight.t : 0
+    const flying = this.flight && this.phase !== 'aim' && this.phase !== 'intro'
+    const t = flying ? this.flight!.t : 0
     const pos = lvl.bodies.map((_, i) => bodyPos(lvl, i, t, { x: 0, y: 0 }))
 
     this.drawGrid(lvl, pos)
-    this.drawHole(lvl)
-    // moon orbit guides
+    this.drawFrame()
+    drawWormhole(ctx, lvl.hole.x, lvl.hole.y, lvl.hole.r, this.time, this.holePulse)
     lvl.bodies.forEach((b) => {
       if (!b.orbit) return
       const c = lvl.bodies[b.orbit.around]
-      ctx.strokeStyle = 'rgba(255,220,160,0.12)'
-      ctx.setLineDash([4, 8])
-      ctx.lineWidth = 1.5
-      ctx.beginPath()
-      ctx.arc(c.x, c.y, b.orbit.radius, 0, Math.PI * 2)
-      ctx.stroke()
-      ctx.setLineDash([])
+      const R = b.orbit.radius
+      ctx.save()
+      ctx.setLineDash([2, 10])
+      glow(ctx, PAL.white, 1, () => { ctx.moveTo(c.x + R, c.y); ctx.arc(c.x, c.y, R, 0, Math.PI * 2) }, 0.25)
+      ctx.restore()
     })
-    lvl.bodies.forEach((b, i) => this.drawBody(b, pos[i]))
-    this.drawDust(lvl)
-    this.drawLaunchPad(lvl)
-    this.drawPreview()
-    this.drawComet()
-    for (const p of this.particles) {
-      const a = Math.max(0, p.life / p.max)
-      ctx.fillStyle = `hsla(${p.hue},100%,70%,${a})`
+    lvl.bodies.forEach((b, i) => drawBody(ctx, b, pos[i].x, pos[i].y, this.time))
+    lvl.dust.forEach((d, i) => {
+      if (this.collected.has(i)) return
+      drawDiamond(ctx, d.x, d.y + Math.sin(this.time * 3 + i) * 2.5, 9, this.time * 1.4 + i, PAL.amber)
+    })
+    this.drawPad(lvl)
+    this.drawAim(lvl)
+    this.drawComet(lvl)
+    ctx.save()
+    ctx.globalCompositeOperation = 'lighter'
+    ctx.lineWidth = 2
+    for (const p of this.sparks) {
+      ctx.globalAlpha = Math.max(0, p.life / p.max)
+      ctx.strokeStyle = p.color
+      const sp = Math.hypot(p.vx, p.vy) || 1
       ctx.beginPath()
-      ctx.arc(p.x, p.y, 2 + 2 * a, 0, Math.PI * 2)
-      ctx.fill()
+      ctx.moveTo(p.x, p.y)
+      ctx.lineTo(p.x - (p.vx / sp) * p.len, p.y - (p.vy / sp) * p.len)
+      ctx.stroke()
     }
+    ctx.restore()
+    for (const p of this.popups) this.text(p.text, p.x, p.y, p.big ? 22 : 15, p.color, Math.min(1, p.life * 2), 'center')
+    if (this.phase === 'intro') this.drawIntro(lvl)
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     if (this.flash > 0) {
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-      ctx.fillStyle = `rgba(200,180,255,${this.flash * 0.25})`
+      ctx.globalCompositeOperation = 'lighter'
+      ctx.globalAlpha = this.flash * 0.3
+      ctx.fillStyle = this.flashColor
       ctx.fillRect(0, 0, w, h)
+      ctx.globalAlpha = 1
+      ctx.globalCompositeOperation = 'source-over'
     }
+    if (this.timeScale < 0.9) {
+      const k = (1 - this.timeScale) / 0.65
+      ctx.fillStyle = `rgba(0,0,0,${0.7 * k})`
+      ctx.fillRect(0, 0, w, 28 * k)
+      ctx.fillRect(0, h - 28 * k, w, 28 * k)
+    }
+  }
+
+  private drawFrame() {
+    const { ctx } = this
+    const c = 22
+    glow(ctx, PAL.violet, 1.5, () => {
+      for (const [x, y, dx, dy] of [[0, 0, 1, 1], [WORLD_W, 0, -1, 1], [0, WORLD_H, 1, -1], [WORLD_W, WORLD_H, -1, -1]]) {
+        ctx.moveTo(x + dx * c, y)
+        ctx.lineTo(x, y)
+        ctx.lineTo(x, y + dy * c)
+      }
+    }, 0.9)
+    ctx.strokeStyle = 'rgba(143,123,255,0.18)'
+    ctx.lineWidth = 1
+    ctx.strokeRect(0, 0, WORLD_W, WORLD_H)
   }
 
   private drawGrid(lvl: Level, pos: Vec[]) {
@@ -359,28 +535,25 @@ export class Engine {
         const y = j * S
         let dx = 0
         let dy = 0
-        lvl.bodies.forEach((b, k) => {
+        for (let k = 0; k < lvl.bodies.length; k++) {
+          const b = lvl.bodies[k]
           const px = pos[k].x - x
           const py = pos[k].y - y
-          const d2 = px * px + py * py
-          const d = Math.sqrt(d2) + 1e-3
-          // warp toward attractors, away from repulsors
-          const pull = Math.min(d * 0.85, (b.gm / 1e5) * 30 / (d + 40))
-          dx += (px / d) * pull * Math.sign(b.gm) * (b.gm < 0 ? 0.6 : 1)
-          dy += (py / d) * pull * Math.sign(b.gm) * (b.gm < 0 ? 0.6 : 1)
-        })
-        const o = (j * cols + i) * 2
+          const d = Math.sqrt(px * px + py * py) + 1e-3
+          const pull = Math.min(d * 0.85, (Math.abs(b.gm) / 1e5) * 30 / (d + 40)) * (b.gm < 0 ? -0.6 : 1)
+          dx += (px / d) * pull
+          dy += (py / d) * pull
+        }
         // pin the sector frame so the warp reads as spacetime, not a wobbling box
-        const edge = Math.min(i, j, cols - 1 - i, rows - 1 - j)
-        const k = Math.min(1, edge / 3)
-        dx *= k
-        dy *= k
-        g[o] = x + Math.max(-S * 1.4, Math.min(S * 1.4, dx))
-        g[o + 1] = y + Math.max(-S * 1.4, Math.min(S * 1.4, dy))
+        const k = Math.min(1, Math.min(i, j, cols - 1 - i, rows - 1 - j) / 3)
+        const o = (j * cols + i) * 2
+        g[o] = x + Math.max(-S * 1.4, Math.min(S * 1.4, dx * k))
+        g[o + 1] = y + Math.max(-S * 1.4, Math.min(S * 1.4, dy * k))
       }
     }
+    ctx.save()
     ctx.lineWidth = 1
-    ctx.strokeStyle = 'rgba(130,120,255,0.13)'
+    ctx.strokeStyle = 'rgba(143,123,255,0.15)'
     ctx.beginPath()
     for (let j = 0; j < rows; j++) {
       for (let i = 0; i < cols; i++) {
@@ -397,230 +570,122 @@ export class Engine {
       }
     }
     ctx.stroke()
-    ctx.strokeStyle = 'rgba(160,150,255,0.25)'
-    ctx.strokeRect(0, 0, WORLD_W, WORLD_H)
-  }
-
-  private drawBody(b: Level['bodies'][number], p: Vec) {
-    const { ctx } = this
-    if (b.kind === 'blackhole') {
-      const glow = ctx.createRadialGradient(p.x, p.y, b.r, p.x, p.y, b.r * 5)
-      glow.addColorStop(0, 'rgba(170,90,255,0.55)')
-      glow.addColorStop(1, 'rgba(170,90,255,0)')
-      ctx.fillStyle = glow
-      ctx.beginPath(); ctx.arc(p.x, p.y, b.r * 5, 0, Math.PI * 2); ctx.fill()
-      ctx.save()
-      ctx.translate(p.x, p.y)
-      ctx.rotate(this.time * 1.4)
-      ctx.strokeStyle = 'rgba(255,190,120,0.8)'
-      ctx.lineWidth = 2.5
-      ctx.beginPath(); ctx.ellipse(0, 0, b.r * 2.4, b.r * 0.8, 0, 0, Math.PI * 2); ctx.stroke()
-      ctx.restore()
-      ctx.fillStyle = '#000'
-      ctx.beginPath(); ctx.arc(p.x, p.y, b.r, 0, Math.PI * 2); ctx.fill()
-      return
-    }
-    if (b.kind === 'repulsor') {
-      const pulse = 1 + 0.15 * Math.sin(this.time * 4)
-      for (let k = 0; k < 3; k++) {
-        const rr = b.r * (1.4 + ((this.time * 0.8 + k / 3) % 1) * 2.6)
-        ctx.strokeStyle = `rgba(80,255,220,${0.5 * (1 - (rr / b.r - 1.4) / 2.6)})`
-        ctx.lineWidth = 2
-        ctx.beginPath(); ctx.arc(p.x, p.y, rr, 0, Math.PI * 2); ctx.stroke()
-      }
-      const g = ctx.createRadialGradient(p.x - b.r * 0.3, p.y - b.r * 0.3, 1, p.x, p.y, b.r * pulse)
-      g.addColorStop(0, '#eafffb')
-      g.addColorStop(0.5, '#3cf2d0')
-      g.addColorStop(1, '#0b6d6a')
-      ctx.fillStyle = g
-      ctx.beginPath(); ctx.arc(p.x, p.y, b.r, 0, Math.PI * 2); ctx.fill()
-      return
-    }
-    const glow = ctx.createRadialGradient(p.x, p.y, b.r * 0.8, p.x, p.y, b.r * 1.9)
-    glow.addColorStop(0, `hsla(${b.hue},90%,60%,0.35)`)
-    glow.addColorStop(1, `hsla(${b.hue},90%,60%,0)`)
-    ctx.fillStyle = glow
-    ctx.beginPath(); ctx.arc(p.x, p.y, b.r * 1.9, 0, Math.PI * 2); ctx.fill()
-    if (b.ring) this.ring(b, p, true)
-    const g = ctx.createRadialGradient(p.x - b.r * 0.4, p.y - b.r * 0.45, b.r * 0.1, p.x, p.y, b.r)
-    g.addColorStop(0, `hsl(${b.hue},85%,78%)`)
-    g.addColorStop(0.55, `hsl(${b.hue},70%,50%)`)
-    g.addColorStop(1, `hsl(${b.hue + 20},70%,18%)`)
-    ctx.fillStyle = g
-    ctx.beginPath(); ctx.arc(p.x, p.y, b.r, 0, Math.PI * 2); ctx.fill()
-    if (b.kind !== 'moon') {
-      // bands
-      ctx.save()
-      ctx.beginPath(); ctx.arc(p.x, p.y, b.r, 0, Math.PI * 2); ctx.clip()
-      ctx.strokeStyle = `hsla(${b.hue + 30},80%,85%,0.13)`
-      ctx.lineWidth = b.r * 0.16
-      for (let k = -2; k <= 2; k++) {
-        ctx.beginPath()
-        ctx.ellipse(p.x, p.y + k * b.r * 0.38, b.r * 1.1, b.r * 0.12, 0.15, 0, Math.PI * 2)
-        ctx.stroke()
-      }
-      ctx.restore()
-    }
-    if (b.ring) this.ring(b, p, false)
-  }
-
-  private ring(b: Level['bodies'][number], p: Vec, back: boolean) {
-    const { ctx } = this
-    ctx.save()
-    ctx.translate(p.x, p.y)
-    ctx.rotate(-0.35)
-    ctx.strokeStyle = `hsla(${b.hue + 40},70%,80%,0.55)`
-    ctx.lineWidth = b.r * 0.14
-    ctx.beginPath()
-    ctx.ellipse(0, 0, b.r * 1.7, b.r * 0.45, 0, back ? Math.PI : 0, back ? Math.PI * 2 : Math.PI)
-    ctx.stroke()
+    ctx.fillStyle = 'rgba(160,140,255,0.4)'
+    for (let o = 0; o < g.length; o += 2) ctx.fillRect(g[o] - 1, g[o + 1] - 1, 2, 2)
     ctx.restore()
   }
 
-  private drawHole(lvl: Level) {
-    const { ctx } = this
-    const { x, y, r } = lvl.hole
-    const g = ctx.createRadialGradient(x, y, 0, x, y, r * 2.4)
-    g.addColorStop(0, 'rgba(255,255,255,0.9)')
-    g.addColorStop(0.2, 'rgba(190,120,255,0.7)')
-    g.addColorStop(1, 'rgba(90,40,255,0)')
-    ctx.fillStyle = g
-    ctx.beginPath(); ctx.arc(x, y, r * 2.4, 0, Math.PI * 2); ctx.fill()
-    ctx.save()
-    ctx.translate(x, y)
-    for (let k = 0; k < 4; k++) {
-      ctx.rotate(Math.PI / 2)
-      ctx.strokeStyle = `hsla(${270 + k * 15},100%,80%,0.7)`
-      ctx.lineWidth = 2.2
-      ctx.beginPath()
-      for (let s = 0; s <= 30; s++) {
-        const a = s * 0.16 - this.time * 2.2
-        const rr = r * (1.25 - s / 30)
-        const px = Math.cos(a) * rr
-        const py = Math.sin(a) * rr
-        if (s === 0) ctx.moveTo(px, py)
-        else ctx.lineTo(px, py)
-      }
-      ctx.stroke()
-    }
-    ctx.restore()
-  }
-
-  private drawDust(lvl: Level) {
-    const { ctx } = this
-    lvl.dust.forEach((d, i) => {
-      if (this.collected.has(i)) return
-      const bob = Math.sin(this.time * 3 + i) * 2.5
-      ctx.save()
-      ctx.translate(d.x, d.y + bob)
-      ctx.rotate(this.time * 0.8 + i)
-      const g = ctx.createRadialGradient(0, 0, 0, 0, 0, 20)
-      g.addColorStop(0, 'rgba(255,230,140,0.55)')
-      g.addColorStop(1, 'rgba(255,200,80,0)')
-      ctx.fillStyle = g
-      ctx.beginPath(); ctx.arc(0, 0, 20, 0, Math.PI * 2); ctx.fill()
-      ctx.fillStyle = '#ffe38a'
-      ctx.beginPath()
-      for (let k = 0; k < 8; k++) {
-        const rr = k % 2 ? 4 : 10
-        const a = (k * Math.PI) / 4
-        ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr)
-      }
-      ctx.closePath()
-      ctx.fill()
-      ctx.restore()
-    })
-  }
-
-  private drawLaunchPad(lvl: Level) {
+  private drawPad(lvl: Level) {
     const { ctx } = this
     const { x, y } = lvl.start
-    ctx.strokeStyle = 'rgba(140,200,255,0.35)'
-    ctx.lineWidth = 2
-    ctx.setLineDash([3, 6])
-    ctx.beginPath(); ctx.arc(x, y, 26 + Math.sin(this.time * 2) * 2, 0, Math.PI * 2); ctx.stroke()
-    ctx.setLineDash([])
-    if (this.phase === 'aim' && !this.drag && !this.aimV) {
-      ctx.fillStyle = 'rgba(200,220,255,0.55)'
-      ctx.font = '600 15px ui-sans-serif, system-ui, sans-serif'
-      ctx.textAlign = 'center'
-      ctx.fillText('drag anywhere · pull back · release', Math.min(WORLD_W - 150, Math.max(150, x)), y + 58)
+    const rot = this.time * 0.6
+    glow(ctx, PAL.cyan, 1.4, () => {
+      for (let i = 0; i <= 6; i++) {
+        const a = rot + (i / 6) * Math.PI * 2
+        const px = x + Math.cos(a) * 24
+        const py = y + Math.sin(a) * 24
+        if (i === 0) ctx.moveTo(px, py)
+        else ctx.lineTo(px, py)
+      }
+    }, 0.6)
+    if (this.phase === 'aim' && !this.drag && !this.aimV && this.shots === 0) {
+      const k = (this.time * 1.2) % 1
+      const yy = y + 40 + k * 30
+      glow(ctx, PAL.cyan, 2, () => {
+        ctx.moveTo(x - 12, yy - 8)
+        ctx.lineTo(x, yy)
+        ctx.lineTo(x + 12, yy - 8)
+      }, 1 - k)
+      this.text('PULL BACK & RELEASE', Math.min(WORLD_W - 170, Math.max(170, x)), y + 96, 16, PAL.cyan, 0.85, 'center')
     }
   }
 
-  private drawPreview() {
+  private drawAim(lvl: Level) {
     const { ctx } = this
     if (this.phase !== 'aim') return
-    const lvl = this.level!
-    // last shot ghost
-    if (this.lastAimV && !this.aimV) {
-      const ghost = simulate(lvl, this.lastAimV.x, this.lastAimV.y, true, 4).path.slice(0, 55)
-      ctx.strokeStyle = 'rgba(255,255,255,0.12)'
-      ctx.lineWidth = 2
-      ctx.beginPath()
-      ghost.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)))
-      ctx.stroke()
+    if (this.ghost.length && !this.aimV) {
+      ctx.save()
+      ctx.setLineDash([3, 7])
+      glow(ctx, PAL.white, 1, () => this.ghost.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y))), 0.2)
+      ctx.restore()
     }
-    if (this.aimV && this.drag) {
-      const sc = this.scale
-      const len = Math.hypot(this.drag.sx - this.drag.x, this.drag.sy - this.drag.y) / sc
-      const power = Math.min(1, Math.hypot(this.aimV.x, this.aimV.y) / MAX_SPEED)
-      ctx.strokeStyle = `hsla(${200 - power * 170},100%,65%,0.8)`
-      ctx.lineWidth = 3
-      ctx.beginPath()
-      ctx.moveTo(lvl.start.x, lvl.start.y)
-      const ux = -this.aimV.x / Math.hypot(this.aimV.x, this.aimV.y)
-      const uy = -this.aimV.y / Math.hypot(this.aimV.x, this.aimV.y)
-      const l = Math.min(len, this.maxDrag() / sc)
-      ctx.lineTo(lvl.start.x + ux * l * 0.5, lvl.start.y + uy * l * 0.5)
-      ctx.stroke()
+    if (!this.aimV) return
+    const speed = Math.hypot(this.aimV.x, this.aimV.y)
+    const power = Math.min(1, speed / MAX_SPEED)
+    const { x, y } = lvl.start
+    const segs = 12
+    const lit = Math.round(power * segs)
+    for (let i = 0; i < segs; i++) {
+      const a0 = Math.PI * 0.75 + (i / segs) * Math.PI * 1.5
+      const a1 = a0 + (Math.PI * 1.5) / segs - 0.06
+      const on = i < lit
+      const color = on ? (i > 8 ? PAL.red : i > 5 ? PAL.amber : PAL.cyan) : PAL.violet
+      glow(ctx, color, 3, () => { ctx.moveTo(x + Math.cos(a0) * 38, y + Math.sin(a0) * 38); ctx.arc(x, y, 38, a0, a1) }, on ? 1 : 0.2)
     }
+    const ux = this.aimV.x / speed
+    const uy = this.aimV.y / speed
+    const pull = 20 + power * 70
+    glow(ctx, PAL.white, 1.4, () => {
+      ctx.moveTo(x - uy * 24, y + ux * 24)
+      ctx.lineTo(x - ux * pull, y - uy * pull)
+      ctx.lineTo(x + uy * 24, y - ux * 24)
+    }, 0.7)
     const n = this.preview.length
+    ctx.save()
+    ctx.globalCompositeOperation = 'lighter'
+    ctx.fillStyle = PAL.cyan
     this.preview.forEach((p, i) => {
-      const a = 0.9 * (1 - i / (n + 2))
-      ctx.fillStyle = `rgba(160,220,255,${a})`
-      ctx.beginPath()
-      ctx.arc(p.x, p.y, 3.2 - (2 * i) / (n + 1), 0, Math.PI * 2)
-      ctx.fill()
+      ctx.globalAlpha = 1 - i / (n + 2)
+      const s = 4 - (2 * i) / (n + 1)
+      ctx.fillRect(p.x - s / 2, p.y - s / 2, s, s)
     })
+    ctx.restore()
   }
 
-  private drawComet() {
+  private drawComet(lvl: Level) {
     const { ctx } = this
-    const lvl = this.level!
     const f = this.flight
-    const p = this.phase === 'aim' || !f ? lvl.start : f
-    if (this.phase === 'dead' && f?.hit !== -1) return
     if (this.phase === 'won') return
-    // trail
+    if (this.phase === 'dead' && f && f.hit !== -1) return
+    const p = this.phase === 'aim' || this.phase === 'intro' || !f ? lvl.start : f
     const tr = this.trail
     for (let i = 1; i < tr.length; i++) {
       const a = i / tr.length
-      ctx.strokeStyle = `hsla(${190 + a * 30},100%,${60 + a * 20}%,${a * 0.8})`
-      ctx.lineWidth = COMET_R * 1.6 * a
-      ctx.lineCap = 'round'
-      ctx.beginPath()
-      ctx.moveTo(tr[i - 1].x, tr[i - 1].y)
-      ctx.lineTo(tr[i].x, tr[i].y)
-      ctx.stroke()
+      glow(ctx, a > 0.7 ? PAL.white : PAL.cyan, 1 + a * 2.5, () => { ctx.moveTo(tr[i - 1].x, tr[i - 1].y); ctx.lineTo(tr[i].x, tr[i].y) }, a)
     }
-    const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, COMET_R * 3.2)
+    ctx.save()
+    ctx.globalCompositeOperation = 'lighter'
+    const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, COMET_R * 3.5)
     g.addColorStop(0, 'rgba(255,255,255,1)')
-    g.addColorStop(0.3, 'rgba(150,230,255,0.9)')
-    g.addColorStop(1, 'rgba(80,160,255,0)')
+    g.addColorStop(0.3, 'rgba(94,242,255,0.8)')
+    g.addColorStop(1, 'rgba(94,242,255,0)')
     ctx.fillStyle = g
-    ctx.beginPath(); ctx.arc(p.x, p.y, COMET_R * 3.2, 0, Math.PI * 2); ctx.fill()
-    ctx.fillStyle = '#fff'
-    ctx.beginPath(); ctx.arc(p.x, p.y, COMET_R * 0.8, 0, Math.PI * 2); ctx.fill()
+    ctx.beginPath(); ctx.arc(p.x, p.y, COMET_R * 3.5, 0, Math.PI * 2); ctx.fill()
+    ctx.restore()
+    fillDisc(ctx, p.x, p.y, COMET_R * 0.75, PAL.white)
   }
-}
 
-function mulberryLite(seed: number) {
-  let a = seed
-  return () => {
-    a = (a + 0x6d2b79f5) | 0
-    let t = Math.imul(a ^ (a >>> 15), 1 | a)
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  private drawIntro(lvl: Level) {
+    const k = this.introT
+    const a = k < 1.2 ? 1 : Math.max(0, 1 - (k - 1.2) / 0.4)
+    const chars = Math.floor(k * 30)
+    const label = lvl.id.startsWith('D') ? 'DAILY ORBIT' : `SECTOR ${lvl.id.slice(1).padStart(2, '0')}`
+    this.text(label.slice(0, chars), WORLD_W / 2, WORLD_H / 2 - 20, 40, PAL.white, a, 'center')
+    this.text(lvl.name.toUpperCase().slice(0, Math.max(0, chars - label.length)), WORLD_W / 2, WORLD_H / 2 + 26, 20, PAL.magenta, a, 'center')
+  }
+
+  private text(s: string, x: number, y: number, size: number, color: string, alpha: number, align: CanvasTextAlign) {
+    const { ctx } = this
+    ctx.save()
+    ctx.font = `${size}px Silkscreen, monospace`
+    ctx.textAlign = align
+    ctx.textBaseline = 'middle'
+    ctx.globalCompositeOperation = 'lighter'
+    ctx.fillStyle = color
+    ctx.globalAlpha = alpha * 0.35
+    ctx.fillText(s, x + 1.5, y + 1.5)
+    ctx.globalAlpha = alpha
+    ctx.fillText(s, x, y)
+    ctx.restore()
   }
 }
